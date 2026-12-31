@@ -182,7 +182,15 @@ async def test_eebus_pairing_not_done(hass, elli):
         await hass.async_block_till_done()
 
 
-async def test_eebus_first_generation(hass, socket_enabled):
+@pytest.fixture
+def quick_rediscovery():
+    """First generation: the wallbox's description is read again after 10, 30 and 60 s."""
+    with patch("ellieebus.client.REDISCOVER_AFTER", (0.2, 0.4, 0.6)), \
+            patch("ellieebus.client.REDISCOVER_SETTLE", 0.2):
+        yield
+
+
+async def test_eebus_first_generation(hass, socket_enabled, quick_rediscovery):
     """ha-elli #3: a first-generation wallbox, set up while no car is plugged in."""
     from pyeebus.simulator import SimulatedEVSE
     from pyeebus.spine import Role
@@ -206,8 +214,11 @@ async def test_eebus_first_generation(hass, socket_enabled):
         entry = result["result"]
         await hass.async_block_till_done()
         await _wait(lambda: hass.states.get("binary_sensor.elli_wallbox_vehicle_connected") is not None)
+        # ha-elli #5: unknown until the description was read again without a car
+        await _wait(lambda: _state(hass, "sensor.elli_wallbox_charge_state") == "unplugged")
         assert _state(hass, "binary_sensor.elli_wallbox_vehicle_connected") == "off"
-        assert _state(hass, "sensor.elli_wallbox_charge_state") == "unplugged"
+        # no maximum reported without a car yet
+        assert hass.states.get("number.elli_wallbox_charging_power_limit").attributes["max"] == 22000
         # no failsafe limit on the first generation
         assert hass.states.get("number.elli_wallbox_failsafe_power") is None
 
@@ -227,6 +238,9 @@ async def test_eebus_first_generation(hass, socket_enabled):
         evse.limits["obligation"] = [6, 6, 6]
 
         await _wait(lambda: evse.limits["obligation"] == [16, 16, 16])  # unrestricted
+        # ha-elli #5: the maximum comes with the car, 16 A x 3 x 230 V
+        await _wait(lambda: hass.states.get("number.elli_wallbox_charging_power_limit").attributes["max"]
+                    == 11040)
         await _wait(lambda: hass.states.get("binary_sensor.elli_wallbox_charging") is not None)
         assert _state(hass, "binary_sensor.elli_wallbox_charging") == "off", "plugged in, no current yet"
         evse.set_charging(10, 1200)
@@ -247,6 +261,26 @@ async def test_eebus_first_generation(hass, socket_enabled):
         await asyncio.sleep(0.3)
         assert _state(hass, "switch.elli_wallbox_power_limit") == "on"
 
+        # ha-elli #5: without a car the switch stays on and the limit is kept for the next car
+        await hass.services.async_call("number", "set_value",
+                                       {"entity_id": "number.elli_wallbox_charging_power_limit", "value": 4200},
+                                       blocking=True)
+        evse.unplug()
+        await _wait(lambda: _state(hass, "sensor.elli_wallbox_charge_state") == "unplugged")
+        assert _state(hass, "switch.elli_wallbox_power_limit") == "on"
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.elli_wallbox_power_limit"},
+                                       blocking=True)
+        assert _state(hass, "switch.elli_wallbox_power_limit") == "off"
+        await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.elli_wallbox_power_limit"},
+                                       blocking=True)
+        assert _state(hass, "switch.elli_wallbox_power_limit") == "on", "no car needed"
+        assert _state(hass, "number.elli_wallbox_charging_power_limit") == "4200.0"
+        assert hass.states.get("number.elli_wallbox_charging_power_limit").attributes["max"] == 11040
+        evse.limits["obligation"] = [16, 16, 16]  # the wallbox forgets the limit with the car
+        evse.plug_in()
+        await _wait(lambda: _state(hass, "binary_sensor.elli_wallbox_vehicle_connected") == "on")
+        await _wait(lambda: evse.limits["obligation"] == [pytest.approx(4200 / 690, abs=0.01)] * 3)
+
         diagnostics = await async_get_config_entry_diagnostics(hass, entry)
         assert diagnostics["status"]["profile"] == "opev"
         assert {e["type"] for e in diagnostics["eebus"]["entities"]} >= {"EVSE", "EV"}
@@ -260,6 +294,16 @@ async def test_eebus_first_generation(hass, socket_enabled):
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
         assert registry.async_get(stale.entity_id) is None
+        # ha-elli #5: the limit and the switch survive the reload
+        await _wait(lambda: _state(hass, "switch.elli_wallbox_power_limit") == "on")
+        assert _state(hass, "number.elli_wallbox_charging_power_limit") == "4200.0"
+        # switched off, the value is kept too
+        await hass.services.async_call("switch", "turn_off", {"entity_id": "switch.elli_wallbox_power_limit"},
+                                       blocking=True)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        await _wait(lambda: _state(hass, "switch.elli_wallbox_power_limit") == "off")
+        assert _state(hass, "number.elli_wallbox_charging_power_limit") == "4200.0"
 
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()

@@ -95,13 +95,25 @@ class EebusCoordinator(DataUpdateCoordinator[ElliStatus]):
 
     @property
     def limit_active(self) -> bool:
-        return bool(self.data and self.data.power_limit_active)
+        """The limit is on. First generation: also while no car is plugged in, when the
+        wallbox has nowhere to take it and it is written on the next plug-in (ha-elli #5)."""
+        d = self.data
+        if d and d.profile == "opev" and d.wanted_power_limit is not None:
+            return True
+        return bool(d and d.power_limit_active)
+
+    @property
+    def max_power(self) -> float | None:
+        d = self.data
+        return (d.max_power or d.nominal_max_power) if d else None
 
     def default_target(self) -> float:
         d = self.data
+        if d and d.profile == "opev" and d.wanted_power_limit is not None:
+            return d.wanted_power_limit
         if d and d.power_limit_active and d.power_limit:
             return d.power_limit
-        return (d.max_power or d.nominal_max_power or 11000.0) if d else 11000.0
+        return self.max_power or 11000.0
 
     async def async_set_target_power(self, watts: float) -> None:
         self.target_power = watts

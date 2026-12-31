@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode, RestoreNumber
 from homeassistant.const import EntityCategory, UnitOfElectricCurrent, UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -115,22 +115,31 @@ class WatchdogTimeoutNumber(ElliEntity, NumberEntity):
         await self.coordinator.async_set_watchdog_timeout(value)
 
 
-class PowerLimitNumber(EebusEntity, NumberEntity):
-    """Charging power limit (EEBUS LPC), 0 pauses. Applied while the limit switch is on."""
+class PowerLimitNumber(EebusEntity, RestoreNumber):
+    """Charging power limit (EEBUS LPC), 0 pauses. Applied while the limit switch is on.
+
+    The value is kept over restarts, also while the switch is off (ha-elli #5)."""
 
     _attr_device_class = NumberDeviceClass.POWER
     _attr_native_unit_of_measurement = UnitOfPower.WATT
     _attr_native_step = 100
+    _attr_native_min_value = 0  # 0 W pauses charging; the wallbox charges with at least its minimum
     _attr_mode = NumberMode.SLIDER
 
     def __init__(self, coordinator: EebusCoordinator) -> None:
         super().__init__(coordinator, "power_limit")
-        status = coordinator.data
-        self._attr_native_min_value = 0  # 0 W pauses charging; the wallbox charges with at least its minimum
-        self._attr_native_max_value = (
-            status.max_power or status.nominal_max_power if status and (status.max_power or status.nominal_max_power)
-            else 22000
-        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if self.coordinator.target_power is None and last and last.native_value is not None:
+            self.coordinator.target_power = last.native_value
+
+    @property
+    def native_max_value(self) -> float:
+        # The first generation reports its maximum only with a car plugged in; elli-eebus
+        # remembers it. Until then: 22 kW, the most an Elli can do.
+        return self.coordinator.max_power or 22000
 
     @property
     def native_value(self) -> float | None:
